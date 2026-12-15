@@ -10,6 +10,7 @@ const {
   buildPasswordLoginPayload,
   parseProductVersion
 } = require('./client-metadata');
+const { renewToken } = require('./yostar-session');
 
 const DEFAULT_SERVER = 'jp';
 const BUY_GREEN_GIFT = false;
@@ -364,6 +365,9 @@ async function openChannel(endpoint, origin, Wrapper) {
         });
       });
     },
+    terminate() {
+      ws.terminate();
+    },
     async close() {
       if (ws.readyState === WebSocket.CLOSED) {
         return;
@@ -377,11 +381,22 @@ async function openChannel(endpoint, origin, Wrapper) {
 }
 
 async function createSessionForRoute(context, route, credentials) {
+  const { server, proto } = context;
+  console.log(`trying gateway route ${route.id}: ${route.endpoint}`);
+  const channel = await openChannel(route.endpoint, server.origin, proto.Wrapper);
+  try {
+    return await loginOnChannel(context, route, credentials, channel);
+  } catch (error) {
+    // 닫지 않으면 서버가 끊을 때까지 30분 동안 프로세스가 남습니다.
+    channel.terminate();
+    throw error;
+  }
+}
+
+async function loginOnChannel(context, route, credentials, channel) {
   const { server, proto, clientMetadata } = context;
   const { uid, token, email, password } = credentials;
   const device = buildDevice(server);
-  console.log(`trying gateway route ${route.id}: ${route.endpoint}`);
-  const channel = await openChannel(route.endpoint, server.origin, proto.Wrapper);
   const call = async (name, requestType, payload, responseType) => {
     const wrapper = await channel.send(name, encode(requestType, payload));
     return responseType ? responseType.decode(wrapper.data) : wrapper;
@@ -590,6 +605,7 @@ function loadRuntimeConfig() {
   const server = getServerConfig(process.env.MS_SERVER);
   const uid = process.env.UID;
   const token = process.env.TOKEN;
+  const deviceId = (process.env.YOSTAR_DEVICE_ID || '').trim();
   const email = process.env.EMAIL;
   const password = process.env.PASSWORD;
 
@@ -604,10 +620,33 @@ function loadRuntimeConfig() {
   return {
     uid,
     token,
+    deviceId,
     email,
     password,
     server
   };
+}
+
+async function renewCredentials(credentials) {
+  const { server, uid, token, deviceId } = credentials;
+  if (server.loginMode !== 'oauth_code') {
+    return { status: 'not_needed' };
+  }
+
+  const result = await renewToken({ serverKey: server.key, uid, token, deviceId });
+  if (process.env.GITHUB_ACTIONS && result.replacementToken) {
+    console.log(`::add-mask::${result.replacementToken}`);
+  }
+  const messages = {
+    renewed: 'token renewal: ok',
+    no_device_id: 'token renewal: skipped (YOSTAR_DEVICE_ID secret is not set)',
+    unsupported: `token renewal: skipped (not supported for ${server.key})`,
+    expired: `token renewal: the token is already expired or rejected (${result.reason})`,
+    refused: `token renewal: refused (${result.reason})`,
+    unreachable: `token renewal: could not reach the login server (${result.reason})`
+  };
+  console.log(messages[result.status]);
+  return result;
 }
 
 async function run() {
@@ -615,7 +654,21 @@ async function run() {
   const { server } = credentials;
   console.log(`selected server: ${server.key}`);
   const context = await loadServerContext(server);
-  const session = await createSession(context, credentials);
+  const renewal = await renewCredentials(credentials);
+  let session;
+  try {
+    session = await createSession(context, credentials);
+  } catch (error) {
+    if (renewal.replacementToken) {
+      console.log('login with TOKEN failed; trying the token returned by the renewal');
+      session = await createSession(context, { ...credentials, token: renewal.replacementToken });
+    } else {
+      if (/ERR_OAUTH2_FAILED/.test(error.message)) {
+        console.error('TOKEN is dead. Issue a new UID/TOKEN in the browser and update the repository secrets.');
+      }
+      throw error;
+    }
+  }
 
   try {
     await runActions(session);
