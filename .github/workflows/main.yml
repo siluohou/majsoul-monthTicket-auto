@@ -21,15 +21,18 @@ jobs:
       run: npm ci
 
     - name: Random Sleep
+      if: github.event_name == 'schedule'  # 손으로 누른 실행은 기다리지 않음
       run: |
         delay=$(( ( RANDOM % 1800 ) + 1 ))
         sleep $delay
 
     - name: Execute month ticket automation
+      timeout-minutes: 5
       run: npm start
       env:
         UID: ${{ secrets.UID }}
         TOKEN: ${{ secrets.TOKEN }}
+        YOSTAR_DEVICE_ID: ${{ secrets.YOSTAR_DEVICE_ID }}
         EMAIL: ${{ secrets.EMAIL }}
         PASSWORD: ${{ secrets.PASSWORD }}
         MS_SERVER: ${{ secrets.MS_SERVER }}
